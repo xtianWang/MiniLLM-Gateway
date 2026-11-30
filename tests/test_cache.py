@@ -44,3 +44,15 @@ async def test_overwrite_refreshes_expiration_and_source():
     assert await cache.get("a") == (b"new", "backup")
     now[0] = 1.75
     assert await cache.get("a") is None
+
+@pytest.mark.anyio
+async def test_expired_recent_entry_evicted_before_live_lru():
+    now = [0]
+    cache = AsyncTTLLRUCache(CacheConfig(capacity=2, ttl=2), lambda: now[0])
+    await cache.put("old", b"a", "one")
+    now[0] = 1
+    await cache.put("live", b"b", "two")
+    await cache.get("old")
+    now[0] = 2
+    await cache.put("new", b"c", "two")
+    assert await cache.get("live") == (b"b", "two")

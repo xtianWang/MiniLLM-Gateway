@@ -1,6 +1,7 @@
 import random
 from collections.abc import AsyncIterator, Callable
 
+import anyio
 import httpx
 from fastapi import HTTPException
 from starlette.responses import Response, StreamingResponse
@@ -22,8 +23,11 @@ class OwnedStream(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self.body_iterator.aclose()
-            await self.cleanup()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    await self.cleanup()
 
 
 class UpstreamRouter:
@@ -55,14 +59,14 @@ class UpstreamRouter:
             if ticket is None:
                 continue
             attempted = True
-            url = str(up.base_url).rstrip("/") + "/v1/chat/completions"
-            outbound = self.client.build_request(
-                "POST", url, json=request.model_dump(exclude_none=True)
-            )
             response = None
             transferred = False
             outcome = None
             try:
+                url = str(up.base_url).rstrip("/") + "/v1/chat/completions"
+                outbound = self.client.build_request(
+                    "POST", url, json=request.model_dump(exclude_none=True)
+                )
                 response = await self.client.send(outbound, stream=True)
                 if response.status_code >= 500:
                     outcome = False
@@ -105,7 +109,8 @@ class UpstreamRouter:
                     if outcome is False:
                         self.metrics.upstream_failures[up.name] += 1
                     if response is not None:
-                        await response.aclose()
+                        with anyio.CancelScope(shield=True):
+                            await response.aclose()
         raise HTTPException(
             502 if attempted else 503,
             "Upstreams failed" if attempted else "No upstream available",

@@ -36,10 +36,13 @@ class AsyncTTLLRUCache:
 
     async def put(self, key: str, body: bytes, source: str):
         async with self.lock:
-            self.entries[key] = (self.clock() + self.config.ttl, body, source)
+            now = self.clock()
+            self.entries[key] = (now + self.config.ttl, body, source)
             self.entries.move_to_end(key)
             if len(self.entries) > self.config.capacity:
-                self.entries.popitem(last=False)
+                victim = next((k for k, entry in self.entries.items() if entry[0] <= now),
+                              next(iter(self.entries)))
+                del self.entries[victim]
 
 
 class Singleflight:

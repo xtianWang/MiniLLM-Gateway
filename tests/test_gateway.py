@@ -351,3 +351,42 @@ async def test_invalid_configuration(config):
 
     with pytest.raises(ValidationError):
         GatewayConfig.load(config)
+
+async def test_build_error_releases_probe(gateway, payload, monkeypatch):
+    from minillm_gateway.circuit_breaker import State
+    from minillm_gateway.models import ChatCompletionRequest
+
+    def fail(*args, **kwargs):
+        raise ValueError("build failed")
+
+    async with gateway() as (_, state):
+        circuit = state.registry.circuits["mock"]
+        circuit.transition(State.HALF_OPEN)
+        monkeypatch.setattr(state.router.client, "build_request", fail)
+        with pytest.raises(ValueError, match="build failed"):
+            await state.router.dispatch(ChatCompletionRequest(**payload), lambda: None)
+        assert circuit.probes == 0
+
+
+async def test_stream_cleanup_survives_cancel_scope():
+    import anyio
+    from minillm_gateway.router import OwnedStream
+
+    closed = []
+
+    async def body():
+        yield b"chunk"
+
+    async def cleanup():
+        await anyio.sleep(0)
+        closed.append(True)
+
+    with anyio.CancelScope() as scope:
+        async def send(message):
+            scope.cancel()
+            await anyio.sleep(0)
+
+        await OwnedStream(body(), cleanup)(
+            {"type": "http", "asgi": {"spec_version": "2.4"}}, None, send
+        )
+    assert closed == [True]
