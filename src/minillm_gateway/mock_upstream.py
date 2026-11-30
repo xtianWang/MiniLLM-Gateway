@@ -35,8 +35,16 @@ def create_mock_app(config: MockConfig | None = None) -> FastAPI:
     )
     app = FastAPI(title="MiniLLM Mock")
 
+    requests = 0
+
+    @app.get("/metrics")
+    async def metrics():
+        return {"chat_requests": requests}
+
     @app.post("/v1/chat/completions")
     async def completions(payload: ChatCompletionRequest, request: Request):
+        nonlocal requests
+        requests += 1
         overrides = {}
         for name in ("fail_rate", "status_code", "timeout_rate"):
             value = request.query_params.get(name)

@@ -1,4 +1,4 @@
-# MiniLLM-Gateway 1.0
+# MiniLLM-Gateway 1.2
 
 轻量级异步 LLM 网关，提供 OpenAI 风格的聊天接口、SSE 流式转发和离线压测。A Python 3.11+ gateway with per-client rate limits, upstream failover, and a built-in mock that runs on loopback. All runtime state lives in one worker process.
 
@@ -8,7 +8,7 @@ flowchart LR
     Bucket --> Lookup{Cache eligible?}
     Lookup -->|yes| Cache[TTL + LRU]
     Lookup -->|no| Router
-    Cache -->|miss| Router[Priority + weight]
+    Cache -->|miss| Singleflight --> Router[Priority + weight]
     Cache -->|hit| Client
     Router --> Circuit[Per-upstream circuit breaker]
     Circuit --> Pool[Shared HTTPX pool]
@@ -42,11 +42,12 @@ Invoke-RestMethod http://127.0.0.1:8000/metrics
 
 | Component | Behavior |
 | --- | --- |
+| Access logs | Every HTTP response echoes the incoming X-Request-ID or a generated UUID4 hex ID. One JSON log per request records the ID, method, path, status, upstream, cache outcome, latency_ms, and ttft_ms for streaming requests. |
 | 连接池 / pool | FastAPI lifespan creates one async HTTP client per gateway worker and closes it on shutdown. Pool limits, connect timeout, and I/O timeout are configurable. |
 | 限流 / admission | Each API key has a monotonic token bucket. Anonymous requests share one bucket. A rejection returns 429 and an integer Retry-After in seconds. Keys identify buckets only. |
 | 路由 / routing | Lower priority numbers run first. Positive weights distribute first choices within a tier. Each eligible upstream is attempted at most once per request. |
 | 熔断 / recovery | Consecutive upstream failures open the circuit. After cooldown, bounded half-open probes determine recovery. Generation tickets discard stale outcomes. |
-| 缓存 / cache | Successful deterministic JSON replies retain the producing upstream and expire from insertion time. Streaming and positive temperatures bypass lookup. X-Cache reports HIT on reuse and MISS on other successful requests. |
+| 缓存 / cache | Successful deterministic JSON replies retain the producing upstream and expire from insertion time. Streaming and positive temperatures bypass lookup. Singleflight shares in-flight work by cache key. X-Cache reports MISS for the leader, COALESCED for followers, and HIT for a stored reply. Both metrics formats expose coalesced_requests. |
 | 流式 / streaming | Forward HTTPX body chunks as they arrive. Failover is possible through the first upstream body read. A later transport failure terminates the stream and counts against its upstream. |
 | 指标 / metrics | GET /metrics exposes completed chat attempts by HTTP status, bounded latency and TTFT samples, cache activity, failures and circuit states. Add ?format=prometheus for text exposition. |
 | 压测 / benchmark | A bounded worker group shares a client. Self-contained mode starts two Uvicorn servers on OS-assigned loopback ports. Distinct prompts and positive temperature exercise the upstream. |
@@ -67,7 +68,7 @@ Direct mock calls also accept query parameters `fail_rate`, `status_code`, and `
 
 ## Benchmark Results / 实测性能与容错数据
 
-Measured on Windows loopback (127.0.0.1) with Python 3.14.6. The client, Uvicorn gateway, and built-in mock upstreams share one event loop. Reproduce from the project environment with `python scripts/run_benchmarks.py`. Each row reports one run.
+Measured on Windows loopback (127.0.0.1) with Python 3.14.6. The benchmark client, Uvicorn gateway, and each mock upstream run in separate OS processes. Reproduce from the project environment with `python scripts/run_benchmarks.py`. Each row reports one run.
 
 ### 1. Cache hits and misses
 
@@ -75,8 +76,8 @@ Each case sends 100 deterministic requests at concurrency 20 with a 40 ms mock d
 
 | X-Cache | RPS | Avg ms | P50 ms | P95 ms | P99 ms | RPS speedup |
 | --- | --- | --- | --- | --- | --- | --- |
-| MISS | 88.53 | 210.04 | 194.75 | 327.78 | 537.21 | 1.00x |
-| HIT | 137.36 | 136.48 | 64.42 | 447.38 | 691.91 | 1.55x |
+| MISS | 56.34 | 323.13 | 207.73 | 1128.70 | 1277.75 | 1.00x |
+| HIT | 50.50 | 367.87 | 166.79 | 1242.41 | 1452.48 | 0.90x |
 
 ### 2. HTTP 500 failover
 
@@ -84,7 +85,7 @@ The primary returns HTTP 500 on every request. The backup has a 20 ms delay. Eve
 
 | Success | Primary state | Threshold | Failures after 10 | Failures after 60 | P95 ms | P99 ms |
 | --- | --- | --- | --- | --- | --- | --- |
-| 60/60 (100%) | OPEN | 10 | 10 | 10 | 473.04 | 479.23 |
+| 60/60 (100%) | OPEN | 10 | 10 | 10 | 369.71 | 460.20 |
 
 ### 3. JSON and SSE concurrency scaling
 
@@ -92,8 +93,16 @@ The mock adds 20 ms per request and 10 ms per streamed token, with zero jitter. 
 
 | Mode | Concurrency | Requests | RPS | P50 ms | P95 ms | P99 ms | TTFT P50 ms | TTFT P95 ms | TTFT P99 ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| JSON | 10 | 100 | 34.03 | 267.30 | 386.37 | 439.48 | — | — | — |
-| JSON | 30 | 100 | 21.71 | 1092.17 | 2635.23 | 3253.60 | — | — | — |
-| JSON | 50 | 100 | 22.93 | 1635.18 | 3434.52 | 3725.49 | — | — | — |
-| SSE | 10 | 60 | 30.01 | 296.14 | 525.03 | 583.07 | 173.34 | 339.82 | 416.29 |
-| SSE | 30 | 60 | 17.84 | 1313.61 | 2799.26 | 3263.16 | 989.18 | 2460.12 | 3142.28 |
+| JSON | 10 | 100 | 70.24 | 110.07 | 259.56 | 379.08 | — | — | — |
+| JSON | 30 | 100 | 46.59 | 353.61 | 1432.53 | 1617.76 | — | — | — |
+| JSON | 50 | 100 | 29.73 | 1205.86 | 2796.59 | 3137.52 | — | — | — |
+| SSE | 10 | 60 | 47.49 | 159.40 | 384.70 | 444.91 | 96.82 | 301.66 | 352.11 |
+| SSE | 30 | 60 | 24.92 | 875.43 | 2201.63 | 2307.21 | 809.02 | 2152.31 | 2237.04 |
+
+### 4. Singleflight stampede protection
+
+Twenty concurrent requests use the same deterministic prompt against a fresh gateway. A one-second mock delay allows the requests to overlap. The mock counts actual chat calls, and the client verifies the response bodies, cache headers, and gateway coalescing counter.
+
+| Client successes | Upstream hits | MISS | COALESCED |
+| --- | --- | --- | --- |
+| 20 | 1 | 1 | 19 |

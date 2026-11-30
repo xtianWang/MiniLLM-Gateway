@@ -1,4 +1,8 @@
 import hashlib
+import json
+import logging
+import os
+import uuid
 import time
 from contextlib import asynccontextmanager
 
@@ -7,7 +11,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
-from .cache import AsyncTTLLRUCache, cache_key
+from starlette.datastructures import Headers, MutableHeaders
+
+from .cache import AsyncTTLLRUCache, Singleflight, cache_key
 from .circuit_breaker import CircuitBreakerRegistry
 from .config import GatewayConfig
 from .metrics import MetricsCollector
@@ -16,31 +22,54 @@ from .rate_limiter import TokenBucketRateLimiter
 from .router import UpstreamRouter
 
 
-class ChatMetricsMiddleware:
+access_log = logging.getLogger("minillm_gateway.access")
+if not access_log.handlers:
+    access_log.addHandler(logging.StreamHandler())
+access_log.setLevel(logging.INFO)
+access_log.propagate = False
+
+
+class AccessMiddleware:
     """Measure through final ASGI body delivery, including validation errors."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] != "/v1/chat/completions":
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
         start = time.monotonic()
         scope["minillm.start"] = start
-        status = 500
+        request_id = Headers(scope=scope).get("x-request-id") or uuid.uuid4().hex
+        fields = dict(request_id=request_id, method=scope["method"], path=scope["path"],
+                      status=500, upstream=None, cache=None)
+        started = False
 
         async def observed(message):
-            nonlocal status
+            nonlocal started
             if message["type"] == "http.response.start":
-                status = message["status"]
+                started = True
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = request_id
+                if "minillm.cache" in scope:
+                    headers["X-Cache"] = scope["minillm.cache"]
+                fields.update(status=message["status"], upstream=headers.get("x-upstream"),
+                              cache=headers.get("x-cache"))
             await send(message)
 
         try:
             await self.app(scope, receive, observed)
+        except Exception:
+            if not started:
+                await JSONResponse({"detail": "Internal Server Error"}, 500)(scope, receive, observed)
+            raise
         finally:
-            scope["app"].state.metrics.complete(
-                status, (time.monotonic() - start) * 1000
-            )
+            fields["latency_ms"] = (time.monotonic() - start) * 1000
+            if scope.get("minillm.stream"):
+                fields["ttft_ms"] = scope.get("minillm.ttft")
+            access_log.info(json.dumps(fields))
+            if scope["path"] == "/v1/chat/completions":
+                scope["app"].state.metrics.complete(fields["status"], fields["latency_ms"])
 
 
 def create_app(config: GatewayConfig | None = None) -> FastAPI:
@@ -51,6 +80,7 @@ def create_app(config: GatewayConfig | None = None) -> FastAPI:
         state = app.state
         state.metrics = MetricsCollector(config.metrics_window)
         state.cache = AsyncTTLLRUCache(config.cache)
+        state.flights = Singleflight()
         state.limiter = TokenBucketRateLimiter(config.rate_limit)
         state.registry = CircuitBreakerRegistry(
             config.upstreams, config.circuit_breaker
@@ -66,8 +96,8 @@ def create_app(config: GatewayConfig | None = None) -> FastAPI:
             state.router = UpstreamRouter(config, client, state.registry, state.metrics)
             yield
 
-    app = FastAPI(title="MiniLLM Gateway", version="1.0.0", lifespan=lifespan)
-    app.add_middleware(ChatMetricsMiddleware)
+    app = FastAPI(title="MiniLLM Gateway", version="1.2.0", lifespan=lifespan)
+    app.add_middleware(AccessMiddleware)
 
     @app.get("/health")
     async def health():
@@ -88,6 +118,7 @@ def create_app(config: GatewayConfig | None = None) -> FastAPI:
         state = app.state
         key = request.headers.get("x-api-key") or request.headers.get("authorization")
         identity = hashlib.sha256(key.encode()).hexdigest() if key else "anonymous"
+        request.scope["minillm.stream"] = payload.stream
         allowed, retry = await state.limiter.acquire(identity)
         if not allowed:
             state.metrics.rate_limited += 1
@@ -107,23 +138,35 @@ def create_app(config: GatewayConfig | None = None) -> FastAPI:
                     media_type="application/json",
                     headers={"X-Cache": "HIT", "X-Upstream": upstream},
                 )
-            state.metrics.cache_misses += 1
 
         def first_token():
-            state.metrics.ttft.append(
-                (time.monotonic() - request.scope["minillm.start"]) * 1000
-            )
+            elapsed = (time.monotonic() - request.scope["minillm.start"]) * 1000
+            request.scope["minillm.ttft"] = elapsed
+            state.metrics.ttft.append(elapsed)
 
-        response = await state.router.dispatch(payload, first_token)
-        if key is not None and response.status_code == 200:
-            await state.cache.put(key, response.body, response.headers["x-upstream"])
-        return response
+        if key is None:
+            return await state.router.dispatch(payload, first_token)
+
+        async def produce():
+            request.scope["minillm.cache"] = "MISS"
+            state.metrics.cache_misses += 1
+            response = await state.router.dispatch(payload, first_token)
+            if response.status_code == 200:
+                await state.cache.put(key, response.body, response.headers["x-upstream"])
+            return response.body, response.status_code, dict(response.headers)
+
+        def joined():
+            request.scope["minillm.cache"] = "COALESCED"
+            state.metrics.coalesced_requests += 1
+
+        body, status, headers = await state.flights.run(key, produce, joined)
+        return Response(body, status, headers)
 
     return app
 
 
 def main():
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000)
+    uvicorn.run(create_app(), host=os.getenv("MINILLM_HOST", "127.0.0.1"), port=8000, access_log=False)
 
 
 if __name__ == "__main__":

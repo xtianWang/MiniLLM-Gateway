@@ -24,6 +24,7 @@ class MetricsCollector:
     def __init__(self, window: int):
         self.status_codes = Counter()
         self.upstream_failures = Counter()
+        self.coalesced_requests = 0
         self.cache_hits = 0
         self.cache_misses = 0
         self.rate_limited = 0
@@ -38,6 +39,7 @@ class MetricsCollector:
         return {
             "total_requests": self.status_codes.total(),
             "status_codes": dict(self.status_codes),
+            "coalesced_requests": self.coalesced_requests,
             "cache_hits": self.cache_hits,
             "cache_misses": self.cache_misses,
             "rate_limited": self.rate_limited,
@@ -67,7 +69,7 @@ class MetricsCollector:
             )
             return f'{name}="{escaped}"'
 
-        for key in ("total_requests", "cache_hits", "cache_misses", "rate_limited"):
+        for key in ("total_requests", "cache_hits", "cache_misses", "coalesced_requests", "rate_limited"):
             emit(key, "counter", [("", data[key])])
         for key, dimension in (
             ("status_codes", "code"),

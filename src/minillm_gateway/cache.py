@@ -40,3 +40,31 @@ class AsyncTTLLRUCache:
             self.entries.move_to_end(key)
             if len(self.entries) > self.config.capacity:
                 self.entries.popitem(last=False)
+
+
+class Singleflight:
+    """Share one producer per key on the gateway event loop."""
+
+    def __init__(self):
+        self.pending = {}
+
+    async def run(self, key, produce, joined):
+        if key in self.pending:
+            joined()
+            future = self.pending[key]
+            await asyncio.wait([future])  # Follower cancellation leaves the producer running.
+            return future.result()
+        future = self.pending[key] = asyncio.get_running_loop().create_future()
+        try:
+            result = await produce()
+            future.set_result(result)
+            return result
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
+        except BaseException as error:
+            future.set_exception(error)
+            future.exception()  # Observe it even when there are no followers.
+            raise
+        finally:
+            del self.pending[key]
