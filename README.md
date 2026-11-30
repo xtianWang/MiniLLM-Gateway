@@ -63,3 +63,37 @@ $env:MINILLM_MOCK_CONFIG = '{"base_latency":0.01,"jitter":0.005,"token_delay":0.
 ```
 
 Direct mock calls also accept query parameters `fail_rate`, `status_code`, and `timeout_rate`, or headers such as `X-Mock-Fail-Rate`. For a repeatable failure, use `?fail_rate=1&status_code=503`. For a transport timeout, set the mock delay above the gateway read timeout.
+
+
+## Benchmark Results / 实测性能与容错数据
+
+Measured on Windows loopback (127.0.0.1) with Python 3.14.6. The client, Uvicorn gateway, and built-in mock upstreams share one event loop. Reproduce from the project environment with `python scripts/run_benchmarks.py`. Each row reports one run.
+
+### 1. Cache hits and misses
+
+Each case sends 100 deterministic requests at concurrency 20 with a 40 ms mock delay. Unique prompts exercise misses. The repeated prompt is warmed once outside the timed batch. Every response is checked for the expected X-Cache header. Speedup is the ratio of hit RPS to miss RPS.
+
+| X-Cache | RPS | Avg ms | P50 ms | P95 ms | P99 ms | RPS speedup |
+| --- | --- | --- | --- | --- | --- | --- |
+| MISS | 88.53 | 210.04 | 194.75 | 327.78 | 537.21 | 1.00x |
+| HIT | 137.36 | 136.48 | 64.42 | 447.38 | 691.91 | 1.55x |
+
+### 2. HTTP 500 failover
+
+The primary returns HTTP 500 on every request. The backup has a 20 ms delay. Every successful response identified the backup in X-Upstream. With concurrency and failure threshold both set to 10, the first batch of ten opened the circuit. The next fifty requests ran during the 300 s cooldown. The two counter readings show how many failures reached the primary in this workload. In other workloads, calls already in flight when the circuit opens can take the total above the threshold.
+
+| Success | Primary state | Threshold | Failures after 10 | Failures after 60 | P95 ms | P99 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| 60/60 (100%) | OPEN | 10 | 10 | 10 | 473.04 | 479.23 |
+
+### 3. JSON and SSE concurrency scaling
+
+The mock adds 20 ms per request and 10 ms per streamed token, with zero jitter. Client latency includes the full response. SSE TTFT ends at the first nonempty content delta, and each stream is checked for its closing DONE marker.
+
+| Mode | Concurrency | Requests | RPS | P50 ms | P95 ms | P99 ms | TTFT P50 ms | TTFT P95 ms | TTFT P99 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| JSON | 10 | 100 | 34.03 | 267.30 | 386.37 | 439.48 | — | — | — |
+| JSON | 30 | 100 | 21.71 | 1092.17 | 2635.23 | 3253.60 | — | — | — |
+| JSON | 50 | 100 | 22.93 | 1635.18 | 3434.52 | 3725.49 | — | — | — |
+| SSE | 10 | 60 | 30.01 | 296.14 | 525.03 | 583.07 | 173.34 | 339.82 | 416.29 |
+| SSE | 30 | 60 | 17.84 | 1313.61 | 2799.26 | 3263.16 | 989.18 | 2460.12 | 3142.28 |
