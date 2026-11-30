@@ -50,6 +50,7 @@ Invoke-RestMethod http://127.0.0.1:8000/metrics
 | 缓存 / cache | Successful deterministic JSON replies retain the producing upstream and expire from insertion time. Streaming and positive temperatures bypass lookup. Singleflight shares in-flight work by cache key. X-Cache reports MISS for the leader, COALESCED for followers, and HIT for a stored reply. Both metrics formats expose coalesced_requests. |
 | 流式 / streaming | Forward HTTPX body chunks as they arrive. Failover is possible through the first upstream body read. A later transport failure terminates the stream and counts against its upstream. |
 | 指标 / metrics | GET /metrics exposes completed chat attempts by HTTP status, bounded latency and TTFT samples, cache activity, failures and circuit states. Add ?format=prometheus for text exposition. |
+| Dashboard | GET /dashboard displays real-time monitoring via the SSE feed at GET /metrics/stream. |
 | 压测 / benchmark | A bounded worker group shares a client. Self-contained mode starts two Uvicorn servers on OS-assigned loopback ports. Distinct prompts and positive temperature exercise the upstream. |
 
 TTFT measures the first nonempty content delta. The gateway times from request arrival and the benchmark times from client dispatch. Latency covers the full response. RPS includes all completed attempts, including errors. Percentiles use linear interpolation.

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -9,13 +10,14 @@ from contextlib import asynccontextmanager
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, PlainTextResponse, Response
 
 from starlette.datastructures import Headers, MutableHeaders
 
 from .cache import AsyncTTLLRUCache, Singleflight, cache_key
 from .circuit_breaker import CircuitBreakerRegistry
 from .config import GatewayConfig
+from .dashboard import DASHBOARD_HTML
 from .metrics import MetricsCollector
 from .models import ChatCompletionRequest
 from .rate_limiter import TokenBucketRateLimiter
@@ -96,7 +98,7 @@ def create_app(config: GatewayConfig | None = None) -> FastAPI:
             state.router = UpstreamRouter(config, client, state.registry, state.metrics)
             yield
 
-    app = FastAPI(title="MiniLLM Gateway", version="1.2.0", lifespan=lifespan)
+    app = FastAPI(title="MiniLLM Gateway", version="1.3.0", lifespan=lifespan)
     app.add_middleware(AccessMiddleware)
 
     @app.get("/health")
@@ -112,6 +114,30 @@ def create_app(config: GatewayConfig | None = None) -> FastAPI:
                 collector.prometheus(states), media_type="text/plain; version=0.0.4"
             )
         return collector.snapshot(states)
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard():
+        return DASHBOARD_HTML
+
+    @app.get("/metrics/stream")
+    async def metrics_stream(request: Request, interval_ms: int = 500, max_events: int | None = None):
+        delay = max(100, min(interval_ms, 5000)) / 1000
+
+        async def events():
+            sent = 0
+            while max_events is None or sent < max_events:
+                if await request.is_disconnected():
+                    return
+                states = app.state.registry.states()
+                snapshot = app.state.metrics.snapshot(states)
+                snapshot["circuit_breakers"] = states
+                yield f"data: {json.dumps(snapshot)}\n\n"
+                sent += 1
+                if max_events is None or sent < max_events:
+                    await asyncio.sleep(delay)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.post("/v1/chat/completions")
     async def completions(payload: ChatCompletionRequest, request: Request):
